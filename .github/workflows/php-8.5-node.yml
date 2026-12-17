@@ -32,7 +32,31 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       ready: ${{ steps.check.outputs.ready }}
+      php: ${{ steps.versions.outputs.php }}
+      nodes: ${{ steps.versions.outputs.nodes }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # workflow_run: read the versions the base images were built from
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      # Read at run time, so a patch bump never edits this file.
+      - name: Read versions
+        id: versions
+        run: |
+          PHP="$(jq -r '.versions["8.5"].php_version' versions.json)"
+          NODES="$(jq -c '.node_versions' versions.json)"
+          # Outputs feed tags, build-args and the matrix: allow only version
+          # numbers, so nothing else from versions.json reaches later steps.
+          if ! [[ "$PHP" =~ ^8\.5\.[0-9]+$ ]] || ! [[ "$NODES" =~ ^\[[0-9]+(,[0-9]+)*\]$ ]]; then
+            echo "::error::versions.json: php_version for 8.5 or node_versions has an unexpected format"
+            exit 1
+          fi
+          echo "PHP $PHP, Node $NODES"
+          echo "php=$PHP" >> "$GITHUB_OUTPUT"
+          echo "nodes=$NODES" >> "$GITHUB_OUTPUT"
+
       - name: Login to GHCR
         uses: docker/login-action@v3
         with:
@@ -43,30 +67,31 @@ jobs:
       # A push can change the base and the node files at once (e.g. a patch bump).
       # Then the base image may not be on ghcr yet; the run chained after
       # php-8.5 builds the variants instead of failing here.
-      - name: Check ghcr.io/wilma-digital/php:8.5.13-toolbox
+      - name: Check base toolbox image on ghcr
         id: check
         env:
           EVENT: ${{ github.event_name }}
+          PHP: ${{ steps.versions.outputs.php }}
         run: |
-          if docker buildx imagetools inspect "ghcr.io/wilma-digital/php:8.5.13-toolbox" >/dev/null 2>&1; then
+          if docker buildx imagetools inspect "ghcr.io/wilma-digital/php:$PHP-toolbox" >/dev/null 2>&1; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT" = "push" ]; then
-            echo "::notice::8.5.13-toolbox is not on ghcr yet, the run after workflow 8.5 builds the Node variants."
+            echo "::notice::$PHP-toolbox is not on ghcr yet, the run after workflow 8.5 builds the Node variants."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::ghcr.io/wilma-digital/php:8.5.13-toolbox not found, run workflow 8.5 first."
+            echo "::error::ghcr.io/wilma-digital/php:$PHP-toolbox not found, run workflow 8.5 first."
             exit 1
           fi
 
   build-node:
-    name: "PHP 8.5.13 toolbox + Node ${{ matrix.nodeVersion }}"
+    name: "PHP ${{ needs.plan.outputs.php }} toolbox + Node ${{ matrix.nodeVersion }}"
     needs: plan
     if: needs.plan.outputs.ready == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        nodeVersion: [22, 24]
+        nodeVersion: ${{ fromJSON(needs.plan.outputs.nodes) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -99,10 +124,10 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ghcr.io/wilma-digital/php:8.5.13-toolbox-node${{ matrix.nodeVersion }}
+            ghcr.io/wilma-digital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }}
             ghcr.io/wilma-digital/php:8.5-toolbox-node${{ matrix.nodeVersion }}
             ghcr.io/wilma-digital/php:8.5-node${{ matrix.nodeVersion }}-toolbox
-            docker.io/wilmadigital/php:8.5.13-toolbox-node${{ matrix.nodeVersion }}
+            docker.io/wilmadigital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }}
             docker.io/wilmadigital/php:8.5-toolbox-node${{ matrix.nodeVersion }}
             docker.io/wilmadigital/php:8.5-node${{ matrix.nodeVersion }}-toolbox
           context: ./src/8.5/node${{ matrix.nodeVersion }}/src
@@ -110,23 +135,26 @@ jobs:
           target: toolbox
           build-args: |
             BASE_IMAGE=ghcr.io/wilma-digital/php
-            PHP_VERSION=8.5.13
+            PHP_VERSION=${{ needs.plan.outputs.php }}
             NODE_VERSION=${{ matrix.nodeVersion }}
           cache-from: type=registry,ref=ghcr.io/wilma-digital/php-cache:8.5-node${{ matrix.nodeVersion }}-toolbox
           cache-to: type=registry,ref=ghcr.io/wilma-digital/php-cache:8.5-node${{ matrix.nodeVersion }}-toolbox,mode=max
 
+      # Expressions go through env, never straight into the script.
       - name: Smoke test toolbox+node image
+        env:
+          REF: ghcr.io/wilma-digital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }}
         run: |
-          docker pull ghcr.io/wilma-digital/php:8.5.13-toolbox-node${{ matrix.nodeVersion }}
-          docker run --rm ghcr.io/wilma-digital/php:8.5.13-toolbox-node${{ matrix.nodeVersion }} php -v
-          docker run --rm ghcr.io/wilma-digital/php:8.5.13-toolbox-node${{ matrix.nodeVersion }} node -v
-          docker run --rm ghcr.io/wilma-digital/php:8.5.13-toolbox-node${{ matrix.nodeVersion }} npm -v
+          docker pull "$REF"
+          docker run --rm "$REF" php -v
+          docker run --rm "$REF" node -v
+          docker run --rm "$REF" npm -v
 
       - name: Trivy scan toolbox-node
         uses: aquasecurity/trivy-action@master
         continue-on-error: true
         with:
-          image-ref: ghcr.io/wilma-digital/php:8.5.13-toolbox-node${{ matrix.nodeVersion }}
+          image-ref: ghcr.io/wilma-digital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }}
           format: 'sarif'
           output: 'trivy-toolbox-node.sarif'
           severity: 'CRITICAL,HIGH'
@@ -136,13 +164,13 @@ jobs:
         if: always() && hashFiles('trivy-toolbox-node.sarif') != ''
         with:
           sarif_file: 'trivy-toolbox-node.sarif'
-          category: 'trivy-toolbox-8.5.13-node${{ matrix.nodeVersion }}'
+          category: 'trivy-toolbox-${{ needs.plan.outputs.php }}-node${{ matrix.nodeVersion }}'
 
       - name: Generate SBOM for toolbox-node
         uses: anchore/sbom-action@v0
         continue-on-error: true
         with:
-          image: ghcr.io/wilma-digital/php:8.5.13-toolbox-node${{ matrix.nodeVersion }}
+          image: ghcr.io/wilma-digital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }}
           format: spdx-json
           output-file: 'sbom-toolbox-node.spdx.json'
 
@@ -150,6 +178,6 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always() && hashFiles('sbom-toolbox-node.spdx.json') != ''
         with:
-          name: 'sbom-toolbox-8.5.13-node${{ matrix.nodeVersion }}'
+          name: 'sbom-toolbox-${{ needs.plan.outputs.php }}-node${{ matrix.nodeVersion }}'
           path: 'sbom-toolbox-node.spdx.json'
           retention-days: 90
