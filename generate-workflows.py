@@ -27,6 +27,14 @@ they stay on a single multi-arch buildx.
 
 Build cache uses a registry (ghcr.io/wilma-digital/php-cache) instead of the
 GitHub Actions cache, whose 10 GB/repo limit thrashes across this large matrix.
+
+Versions are read at RUN time: each workflow's `plan` job checks out the repo
+and takes the patch window, the newest patch and the Node versions from
+versions.json. The generated YAML therefore depends only on the PHP minor and
+its build type, so a patch bump (check-releases.yml) changes versions.json and
+src/ but never a file under .github/workflows/. GITHUB_TOKEN may not push
+workflow files, which is why the auto-update PR failed while the YAML carried
+patch numbers.
 """
 
 import json
@@ -102,11 +110,11 @@ def _per_arch_build_step(target: str) -> str:
 """
 
 
-def _merge_manifest_step(name: str, tags: list, rolling_tags: list, latest_patch: int, target: str) -> str:
+def _merge_manifest_step(name: str, tags: list, rolling_tags: list, target: str) -> str:
     """Assemble a multi-arch manifest on ghcr and the Docker Hub mirror.
 
     `tags` are written for every patch (X.Y.Z...), `rolling_tags` (X.Y...) only
-    for the newest patch of the window.
+    for the newest patch of the window (plan output `latest`, from versions.json).
     """
     fixed = ' '.join(tags)
     rolling = ' '.join(rolling_tags)
@@ -114,9 +122,10 @@ def _merge_manifest_step(name: str, tags: list, rolling_tags: list, latest_patch
         env:
           V: ${{{{ matrix.version }}}}
           P: ${{{{ matrix.patchVersion }}}}
+          LATEST: ${{{{ needs.plan.outputs.latest }}}}
         run: |
           NAMES="{fixed}"
-          if [ "$P" = "{latest_patch}" ]; then
+          if [ "$P" = "$LATEST" ]; then
             NAMES="$NAMES {rolling}"
           fi
           TAGS=()
@@ -195,12 +204,8 @@ def _smoke_test_step(php_ref: str, toolbox_ref: str, official: bool) -> str:
 
 
 def generate_base_workflow(version: str, version_config: dict) -> str:
-    patch_versions = version_config['patch_versions']
     official = version_config.get('build') == 'official'
     template = 'Dockerfile.official.template' if official else 'Dockerfile.template'
-    patch_str = ', '.join(str(p) for p in patch_versions)
-    patch_words = ' '.join(str(p) for p in patch_versions)
-    latest_patch = max(patch_versions)
     cron_time = BASE_SCHEDULE.get(version, '00 7 * * 1')
 
     platforms_yaml = '\n'.join(
@@ -247,7 +252,11 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       patches: ${{{{ steps.select.outputs.patches }}}}
+      latest: ${{{{ steps.select.outputs.latest }}}}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Login to GHCR
         uses: docker/login-action@v3
         with:
@@ -257,27 +266,35 @@ jobs:
 
       # Patches are built once and then frozen. Weekly runs refresh only the
       # newest patch; pushes add patches that are not on ghcr yet.
+      # The window comes from versions.json, so a patch bump never edits this file.
       - name: Select patches
         id: select
         env:
           EVENT: ${{{{ github.event_name }}}}
           REBUILD_ALL: ${{{{ inputs.rebuild_all }}}}
         run: |
+          WINDOW="$(jq -r '.versions["{version}"].patch_versions | map(tostring) | join(" ")' versions.json)"
+          LATEST="$(jq -r '.versions["{version}"].patch_versions | max' versions.json)"
+          if [ -z "$WINDOW" ] || [ "$LATEST" = "null" ]; then
+            echo "::error::versions.json has no patch_versions for {version}"
+            exit 1
+          fi
           if [ "$EVENT" = "schedule" ]; then
-            SELECTED="{latest_patch}"
+            SELECTED="$LATEST"
           elif [ "$REBUILD_ALL" = "true" ]; then
-            SELECTED="{patch_words}"
+            SELECTED="$WINDOW"
           else
             SELECTED=""
-            for p in {patch_words}; do
-              if [ "$p" = "{latest_patch}" ] || ! docker buildx imagetools inspect "{IMAGE}:{version}.$p-fpm" >/dev/null 2>&1; then
+            for p in $WINDOW; do
+              if [ "$p" = "$LATEST" ] || ! docker buildx imagetools inspect "{IMAGE}:{version}.$p-fpm" >/dev/null 2>&1; then
                 SELECTED="$SELECTED $p"
               fi
             done
           fi
           PATCHES="[$(echo "$SELECTED" | xargs | tr ' ' ',')]"
-          echo "Building {version} patches: $PATCHES (window: [{patch_str}])"
+          echo "Building {version} patches: $PATCHES (window: [$WINDOW], newest: $LATEST)"
           echo "patches=$PATCHES" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
 
   build-base:
     name: "PHP ${{{{ matrix.version }}}}.${{{{ matrix.patchVersion }}}} (${{{{ matrix.platform.arch }}}})"
@@ -328,18 +345,17 @@ jobs:
           path: /tmp/digests
           merge-multiple: true
 
-{_merge_manifest_step('fpm', ['$V.$P', '$V.$P-fpm'], ['$V', '$V-fpm'], latest_patch, 'php')}
-{_merge_manifest_step('toolbox', ['$V.$P-toolbox'], ['$V-toolbox'], latest_patch, 'toolbox')}
+{_merge_manifest_step('fpm', ['$V.$P', '$V.$P-fpm'], ['$V', '$V-fpm'], 'php')}
+{_merge_manifest_step('toolbox', ['$V.$P-toolbox'], ['$V-toolbox'], 'toolbox')}
 {_smoke_test_step(php_ref, toolbox_ref, official)}
 {_scan_and_sbom(php_ref, 'php', 'php-' + version + '.${{ matrix.patchVersion }}')}
 {_scan_and_sbom(toolbox_ref, 'toolbox', 'toolbox-' + version + '.${{ matrix.patchVersion }}')}"""
 
 
-def generate_node_workflow(version: str, version_config: dict, node_versions: list) -> str:
-    node_str = ', '.join(str(n) for n in node_versions)
-    latest_patch = max(version_config['patch_versions'])
-    php_full = f"{version}.{latest_patch}"
-    ref = f"{IMAGE}:{php_full}-toolbox-node${{{{ matrix.nodeVersion }}}}"
+def generate_node_workflow(version: str) -> str:
+    # PHP patch and Node versions come from versions.json at run time (plan job).
+    php = "${{ needs.plan.outputs.php }}"
+    ref = f"{IMAGE}:{php}-toolbox-node${{{{ matrix.nodeVersion }}}}"
 
     # Node variants exist only for the toolbox and only on the newest patch.
     # X.Y-nodeNN-toolbox is the pre-ghcr tag name, kept as an alias.
@@ -347,7 +363,7 @@ def generate_node_workflow(version: str, version_config: dict, node_versions: li
         f"            {registry}:{name}"
         for registry in (IMAGE, MIRROR)
         for name in (
-            f"{php_full}-toolbox-node${{{{ matrix.nodeVersion }}}}",
+            f"{php}-toolbox-node${{{{ matrix.nodeVersion }}}}",
             f"{version}-toolbox-node${{{{ matrix.nodeVersion }}}}",
             f"{version}-node${{{{ matrix.nodeVersion }}}}-toolbox",
         )
@@ -387,7 +403,29 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       ready: ${{{{ steps.check.outputs.ready }}}}
+      php: ${{{{ steps.versions.outputs.php }}}}
+      nodes: ${{{{ steps.versions.outputs.nodes }}}}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # workflow_run: read the versions the base images were built from
+          ref: ${{{{ github.event.workflow_run.head_sha || github.sha }}}}
+
+      # Read at run time, so a patch bump never edits this file.
+      - name: Read versions
+        id: versions
+        run: |
+          PHP="$(jq -r '.versions["{version}"].php_version' versions.json)"
+          NODES="$(jq -c '.node_versions' versions.json)"
+          if [ "$PHP" = "null" ] || [ "$NODES" = "null" ] || [ "$NODES" = "[]" ]; then
+            echo "::error::versions.json has no php_version for {version} or no node_versions"
+            exit 1
+          fi
+          echo "PHP $PHP, Node $NODES"
+          echo "php=$PHP" >> "$GITHUB_OUTPUT"
+          echo "nodes=$NODES" >> "$GITHUB_OUTPUT"
+
       - name: Login to GHCR
         uses: docker/login-action@v3
         with:
@@ -398,30 +436,31 @@ jobs:
       # A push can change the base and the node files at once (e.g. a patch bump).
       # Then the base image may not be on ghcr yet; the run chained after
       # php-{version} builds the variants instead of failing here.
-      - name: Check {IMAGE}:{php_full}-toolbox
+      - name: Check base toolbox image on ghcr
         id: check
         env:
           EVENT: ${{{{ github.event_name }}}}
+          PHP: ${{{{ steps.versions.outputs.php }}}}
         run: |
-          if docker buildx imagetools inspect "{IMAGE}:{php_full}-toolbox" >/dev/null 2>&1; then
+          if docker buildx imagetools inspect "{IMAGE}:$PHP-toolbox" >/dev/null 2>&1; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT" = "push" ]; then
-            echo "::notice::{php_full}-toolbox is not on ghcr yet, the run after workflow {version} builds the Node variants."
+            echo "::notice::$PHP-toolbox is not on ghcr yet, the run after workflow {version} builds the Node variants."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::{IMAGE}:{php_full}-toolbox not found, run workflow {version} first."
+            echo "::error::{IMAGE}:$PHP-toolbox not found, run workflow {version} first."
             exit 1
           fi
 
   build-node:
-    name: "PHP {php_full} toolbox + Node ${{{{ matrix.nodeVersion }}}}"
+    name: "PHP {php} toolbox + Node ${{{{ matrix.nodeVersion }}}}"
     needs: plan
     if: needs.plan.outputs.ready == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        nodeVersion: [{node_str}]
+        nodeVersion: ${{{{ fromJSON(needs.plan.outputs.nodes) }}}}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -448,7 +487,7 @@ jobs:
           target: toolbox
           build-args: |
             BASE_IMAGE={IMAGE}
-            PHP_VERSION={php_full}
+            PHP_VERSION={php}
             NODE_VERSION=${{{{ matrix.nodeVersion }}}}
           cache-from: type=registry,ref={CACHE_REPO}:{version}-node${{{{ matrix.nodeVersion }}}}-toolbox
           cache-to: type=registry,ref={CACHE_REPO}:{version}-node${{{{ matrix.nodeVersion }}}}-toolbox,mode=max
@@ -460,7 +499,7 @@ jobs:
           docker run --rm {ref} node -v
           docker run --rm {ref} npm -v
 
-{_scan_and_sbom(ref, 'toolbox-node', 'toolbox-' + php_full + '-node${{ matrix.nodeVersion }}')}"""
+{_scan_and_sbom(ref, 'toolbox-node', 'toolbox-' + php + '-node${{ matrix.nodeVersion }}')}"""
 
 
 def main():
@@ -470,7 +509,6 @@ def main():
 
     config = load_versions(versions_path)
     versions = config['versions']
-    node_versions = config.get('node_versions', [])
 
     print(f"Generating workflow files for {len(versions)} PHP versions...")
 
@@ -482,7 +520,7 @@ def main():
 
         node_path = workflows_dir / f'php-{version}-node.yml'
         with open(node_path, 'w') as f:
-            f.write(generate_node_workflow(version, version_config, node_versions))
+            f.write(generate_node_workflow(version))
         print(f"✓ Generated {node_path}")
 
     print("\nSuccessfully generated all workflow files!")

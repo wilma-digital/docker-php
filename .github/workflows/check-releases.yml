@@ -62,6 +62,18 @@ jobs:
           chmod +x generate-workflows.py
           python3 generate-workflows.py
 
+      # GITHUB_TOKEN may not push files under .github/workflows/. The workflows
+      # read versions from versions.json at run time, so a version bump must not
+      # change them; if it does, fail here with the reason, not at the push.
+      - name: Ensure workflow files are unchanged
+        if: steps.check.outputs.updated == 'true'
+        run: |
+          if ! git diff --quiet -- .github/workflows; then
+            echo "::error::A version bump changed workflow files. GITHUB_TOKEN cannot push them. Move the value into versions.json (read at run time) or regenerate the workflows in a manual PR."
+            git diff --stat -- .github/workflows
+            exit 1
+          fi
+
       - name: Create Pull Request
         if: steps.check.outputs.updated == 'true'
         uses: peter-evans/create-pull-request@v6

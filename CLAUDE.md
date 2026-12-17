@@ -173,7 +173,15 @@ The repository automatically checks for new PHP releases:
 - Checks PHP releases API
 - Updates `versions.json` if newer patch versions exist
 - Regenerates Dockerfiles and workflows
-- Creates pull request with changes
+- Fails if the workflows changed (see below), otherwise creates a pull request
+
+**Workflows carry no version numbers.** Each workflow's `plan` job reads the patch window,
+the newest patch and the Node versions from `versions.json` at run time. A version bump
+therefore touches only `versions.json` and `src/`. Keep it that way: `GITHUB_TOKEN` may not
+push files under `.github/workflows/`, so the auto-update PR fails as soon as a generated
+workflow depends on a value that changes with a release (failed runs 2026-11-19 and
+2026-12-17 before this rule). Editing the generator itself or adding a PHP minor still
+regenerates the workflows, in a manual PR.
 
 ## Building Images
 
@@ -252,7 +260,8 @@ top of an already-published toolbox image:
      Xdebug off by default and loadable), Trivy and SBOM on the final tags.
    - Scheduled **Monday**.
 2. `.github/workflows/php-<version>-node.yml` — job `build-node`. Layers Node.js on the
-   newest patch's toolbox image, single multi-arch buildx. Job `plan` checks that this
+   newest patch's toolbox image, single multi-arch buildx. Job `plan` reads `php_version`
+   and `node_versions` from `versions.json` (matrix via `fromJSON`) and checks that this
    toolbox image is on ghcr first. No schedule of its own: it runs after every successful
    base run on main (`workflow_run`), which covers the weekly refresh and base changes.
 
