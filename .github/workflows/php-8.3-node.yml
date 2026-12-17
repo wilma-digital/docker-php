@@ -47,8 +47,10 @@ jobs:
         run: |
           PHP="$(jq -r '.versions["8.3"].php_version' versions.json)"
           NODES="$(jq -c '.node_versions' versions.json)"
-          if [ "$PHP" = "null" ] || [ "$NODES" = "null" ] || [ "$NODES" = "[]" ]; then
-            echo "::error::versions.json has no php_version for 8.3 or no node_versions"
+          # Outputs feed tags, build-args and the matrix: allow only version
+          # numbers, so nothing else from versions.json reaches later steps.
+          if ! [[ "$PHP" =~ ^8\.3\.[0-9]+$ ]] || ! [[ "$NODES" =~ ^\[[0-9]+(,[0-9]+)*\]$ ]]; then
+            echo "::error::versions.json: php_version for 8.3 or node_versions has an unexpected format"
             exit 1
           fi
           echo "PHP $PHP, Node $NODES"
@@ -138,12 +140,15 @@ jobs:
           cache-from: type=registry,ref=ghcr.io/wilma-digital/php-cache:8.3-node${{ matrix.nodeVersion }}-toolbox
           cache-to: type=registry,ref=ghcr.io/wilma-digital/php-cache:8.3-node${{ matrix.nodeVersion }}-toolbox,mode=max
 
+      # Expressions go through env, never straight into the script.
       - name: Smoke test toolbox+node image
+        env:
+          REF: ghcr.io/wilma-digital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }}
         run: |
-          docker pull ghcr.io/wilma-digital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }}
-          docker run --rm ghcr.io/wilma-digital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }} php -v
-          docker run --rm ghcr.io/wilma-digital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }} node -v
-          docker run --rm ghcr.io/wilma-digital/php:${{ needs.plan.outputs.php }}-toolbox-node${{ matrix.nodeVersion }} npm -v
+          docker pull "$REF"
+          docker run --rm "$REF" php -v
+          docker run --rm "$REF" node -v
+          docker run --rm "$REF" npm -v
 
       - name: Trivy scan toolbox-node
         uses: aquasecurity/trivy-action@master

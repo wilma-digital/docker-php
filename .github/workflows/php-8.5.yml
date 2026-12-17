@@ -57,8 +57,9 @@ jobs:
         run: |
           WINDOW="$(jq -r '.versions["8.5"].patch_versions | map(tostring) | join(" ")' versions.json)"
           LATEST="$(jq -r '.versions["8.5"].patch_versions | max' versions.json)"
-          if [ -z "$WINDOW" ] || [ "$LATEST" = "null" ]; then
-            echo "::error::versions.json has no patch_versions for 8.5"
+          # Only patch numbers may reach the matrix and the tags.
+          if ! [[ "$WINDOW" =~ ^[0-9]+(\ [0-9]+)*$ ]] || ! [[ "$LATEST" =~ ^[0-9]+$ ]]; then
+            echo "::error::versions.json: patch_versions for 8.5 missing or not numeric"
             exit 1
           fi
           if [ "$EVENT" = "schedule" ]; then
@@ -230,20 +231,23 @@ jobs:
 
       - name: Smoke test images
         shell: bash
+        env:
+          PHP_REF: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm
+          TOOLBOX_REF: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox
         run: |
           set -euo pipefail
-          docker pull ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm
-          docker pull ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox
-          docker run --rm ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm php -v
-          docker run --rm ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm composer --version
-          docker run --rm ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm which patch
-          MODULES="$(docker run --rm ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm php -m)"
+          docker pull "$PHP_REF"
+          docker pull "$TOOLBOX_REF"
+          docker run --rm "$PHP_REF" php -v
+          docker run --rm "$PHP_REF" composer --version
+          docker run --rm "$PHP_REF" which patch
+          MODULES="$(docker run --rm "$PHP_REF" php -m)"
           for ext in 'apcu' 'bcmath' 'bz2' 'exif' 'gd' 'gmp' 'igbinary' 'imagick' 'intl' 'mysqli' 'pcntl' 'pdo_mysql' 'redis' 'soap' 'sockets' 'sodium' 'tidy' 'xsl' 'zip' 'Zend OPcache'; do
             grep -qx "$ext" <<<"$MODULES" || { echo "missing extension: $ext"; exit 1; }
           done
-          docker run --rm ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox php -m | grep -x xdebug >/dev/null && { echo "xdebug must be off by default"; exit 1; }
-          docker run --rm -e PHP_EXT_ENABLE="xdebug pcov" ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox php -m | grep -x xdebug >/dev/null
-          docker run --rm -e PHP_EXT_ENABLE="xdebug pcov" ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox php -m | grep -x pcov >/dev/null
+          docker run --rm "$TOOLBOX_REF" php -m | grep -x xdebug >/dev/null && { echo "xdebug must be off by default"; exit 1; }
+          docker run --rm -e PHP_EXT_ENABLE="xdebug pcov" "$TOOLBOX_REF" php -m | grep -x xdebug >/dev/null
+          docker run --rm -e PHP_EXT_ENABLE="xdebug pcov" "$TOOLBOX_REF" php -m | grep -x pcov >/dev/null
 
       - name: Trivy scan php
         uses: aquasecurity/trivy-action@master

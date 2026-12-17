@@ -179,26 +179,30 @@ def _scan_and_sbom(image_ref: str, kind: str, slug: str) -> str:
 
 
 def _smoke_test_step(php_ref: str, toolbox_ref: str, official: bool) -> str:
+    # Image refs contain expressions: pass them through env, never into the script.
     if official:
         exts = ' '.join(f"'{e}'" for e in OFFICIAL_EXTENSIONS)
-        ext_check = f"""          MODULES="$(docker run --rm {php_ref} php -m)"
+        ext_check = f"""          MODULES="$(docker run --rm "$PHP_REF" php -m)"
           for ext in {exts}; do
             grep -qx "$ext" <<<"$MODULES" || {{ echo "missing extension: $ext"; exit 1; }}
           done
-          docker run --rm {toolbox_ref} php -m | grep -x xdebug >/dev/null && {{ echo "xdebug must be off by default"; exit 1; }}
-          docker run --rm -e PHP_EXT_ENABLE="xdebug pcov" {toolbox_ref} php -m | grep -x xdebug >/dev/null
-          docker run --rm -e PHP_EXT_ENABLE="xdebug pcov" {toolbox_ref} php -m | grep -x pcov >/dev/null"""
+          docker run --rm "$TOOLBOX_REF" php -m | grep -x xdebug >/dev/null && {{ echo "xdebug must be off by default"; exit 1; }}
+          docker run --rm -e PHP_EXT_ENABLE="xdebug pcov" "$TOOLBOX_REF" php -m | grep -x xdebug >/dev/null
+          docker run --rm -e PHP_EXT_ENABLE="xdebug pcov" "$TOOLBOX_REF" php -m | grep -x pcov >/dev/null"""
     else:
-        ext_check = f"""          docker run --rm {php_ref} php -m | grep -E "redis|imagick|opcache\""""
+        ext_check = """          docker run --rm "$PHP_REF" php -m | grep -E "redis|imagick|opcache\""""
     return f"""      - name: Smoke test images
         shell: bash
+        env:
+          PHP_REF: {php_ref}
+          TOOLBOX_REF: {toolbox_ref}
         run: |
           set -euo pipefail
-          docker pull {php_ref}
-          docker pull {toolbox_ref}
-          docker run --rm {php_ref} php -v
-          docker run --rm {php_ref} composer --version
-          docker run --rm {php_ref} which patch
+          docker pull "$PHP_REF"
+          docker pull "$TOOLBOX_REF"
+          docker run --rm "$PHP_REF" php -v
+          docker run --rm "$PHP_REF" composer --version
+          docker run --rm "$PHP_REF" which patch
 {ext_check}
 """
 
@@ -275,8 +279,9 @@ jobs:
         run: |
           WINDOW="$(jq -r '.versions["{version}"].patch_versions | map(tostring) | join(" ")' versions.json)"
           LATEST="$(jq -r '.versions["{version}"].patch_versions | max' versions.json)"
-          if [ -z "$WINDOW" ] || [ "$LATEST" = "null" ]; then
-            echo "::error::versions.json has no patch_versions for {version}"
+          # Only patch numbers may reach the matrix and the tags.
+          if ! [[ "$WINDOW" =~ ^[0-9]+(\\ [0-9]+)*$ ]] || ! [[ "$LATEST" =~ ^[0-9]+$ ]]; then
+            echo "::error::versions.json: patch_versions for {version} missing or not numeric"
             exit 1
           fi
           if [ "$EVENT" = "schedule" ]; then
@@ -355,7 +360,8 @@ jobs:
 def generate_node_workflow(version: str) -> str:
     # PHP patch and Node versions come from versions.json at run time (plan job).
     php = "${{ needs.plan.outputs.php }}"
-    ref = f"{IMAGE}:{php}-toolbox-node${{{{ matrix.nodeVersion }}}}"
+    re_version = version.replace('.', '\\.')
+    ref =f"{IMAGE}:{php}-toolbox-node${{{{ matrix.nodeVersion }}}}"
 
     # Node variants exist only for the toolbox and only on the newest patch.
     # X.Y-nodeNN-toolbox is the pre-ghcr tag name, kept as an alias.
@@ -418,8 +424,10 @@ jobs:
         run: |
           PHP="$(jq -r '.versions["{version}"].php_version' versions.json)"
           NODES="$(jq -c '.node_versions' versions.json)"
-          if [ "$PHP" = "null" ] || [ "$NODES" = "null" ] || [ "$NODES" = "[]" ]; then
-            echo "::error::versions.json has no php_version for {version} or no node_versions"
+          # Outputs feed tags, build-args and the matrix: allow only version
+          # numbers, so nothing else from versions.json reaches later steps.
+          if ! [[ "$PHP" =~ ^{re_version}\\.[0-9]+$ ]] || ! [[ "$NODES" =~ ^\\[[0-9]+(,[0-9]+)*\\]$ ]]; then
+            echo "::error::versions.json: php_version for {version} or node_versions has an unexpected format"
             exit 1
           fi
           echo "PHP $PHP, Node $NODES"
@@ -492,12 +500,15 @@ jobs:
           cache-from: type=registry,ref={CACHE_REPO}:{version}-node${{{{ matrix.nodeVersion }}}}-toolbox
           cache-to: type=registry,ref={CACHE_REPO}:{version}-node${{{{ matrix.nodeVersion }}}}-toolbox,mode=max
 
+      # Expressions go through env, never straight into the script.
       - name: Smoke test toolbox+node image
+        env:
+          REF: {ref}
         run: |
-          docker pull {ref}
-          docker run --rm {ref} php -v
-          docker run --rm {ref} node -v
-          docker run --rm {ref} npm -v
+          docker pull "$REF"
+          docker run --rm "$REF" php -v
+          docker run --rm "$REF" node -v
+          docker run --rm "$REF" npm -v
 
 {_scan_and_sbom(ref, 'toolbox-node', 'toolbox-' + php + '-node${{ matrix.nodeVersion }}')}"""
 
