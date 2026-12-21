@@ -54,6 +54,53 @@
         13,
         14
       ]
+    },
+    "8.6": {
+      "php_version": "8.6.1",
+      "build": "official",
+      "debian": "trixie",
+      "maintained": true,
+      "preview": true,
+      "patch_versions": [
+        0,
+        1
+      ],
+      "extension_sources": {
+        "build_deps": [
+          "libmagickwand-dev",
+          "libzstd-dev",
+          "liblz4-dev"
+        ],
+        "php": [
+          {
+            "name": "igbinary",
+            "url": "https://codeload.github.com/igbinary/igbinary/tar.gz/938c05d3eb953663b20f4bcc7ca5b4cafb249b52"
+          },
+          {
+            "name": "redis",
+            "url": "https://pecl.php.net/get/redis-6.4.0RC3.tgz",
+            "configure": "--enable-redis-igbinary --enable-redis-lzf --enable-redis-zstd --with-libzstd --enable-redis-lz4 --with-liblz4"
+          },
+          {
+            "name": "apcu",
+            "url": "https://pecl.php.net/get/apcu-5.2.0.tgz"
+          },
+          {
+            "name": "imagick",
+            "url": "https://codeload.github.com/Imagick/imagick/tar.gz/6e058f221ce6e51173608b99da6e47e45b621934"
+          }
+        ],
+        "toolbox": [
+          {
+            "name": "xdebug",
+            "url": "https://codeload.github.com/xdebug/xdebug/tar.gz/61a5212380bbd6f4f173ac4b869ba43fc8f5168f"
+          },
+          {
+            "name": "pcov",
+            "url": "https://codeload.github.com/krakjoe/pcov/tar.gz/3795c08561d69ca7f55f693492de59a65a6a182d"
+          }
+        ]
+      }
     }
   },
   "node_versions": [

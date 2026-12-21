@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository Overview
 
-This repository contains Docker images for OpenMage PHP containers with automated version management. It supports PHP versions 8.2-8.5. Images come in two variants: `php`/`fpm` (runtime) and `toolbox` (extended with development tools); the toolbox of the newest patch per minor is also offered with Node.js (22, 24; 26 from its LTS start on 2026-10-28).
+This repository contains Docker images for OpenMage PHP containers with automated version management. It supports PHP versions 8.2-8.5, plus 8.6 as a preview (see "PHP 8.6 Preview"). Images come in two variants: `php`/`fpm` (runtime) and `toolbox` (extended with development tools); the toolbox of the newest patch per minor is also offered with Node.js (22, 24; 26 from its LTS start on 2026-10-28).
 
 **Registry**: `ghcr.io/wilma-digital/php` is primary (pushed with `GITHUB_TOKEN`), `docker.io/wilmadigital/php` is a mirror while consumers migrate.
 
@@ -240,6 +240,40 @@ Downstream projects should use the rolling `8.5-toolbox` (etc.) tag to pick up p
 releases automatically. Rolling tags are published only by the build for the highest patch
 in `versions.json` → `patch_versions`.
 
+**Preview minors** (`"preview": true` in `versions.json`, currently 8.6) get only
+`X.Y.Z-preview`, `X.Y.Z-fpm-preview` and `X.Y.Z-toolbox-preview`: no rolling `X.Y` tags, no
+Node variants, and only the newest patch is built. They are for compatibility tests, not
+production, because some extensions come from unreleased commits.
+
+## PHP 8.6 Preview: extensions from source
+
+The official `php:8.6` image ships no `pear`/`pecl`, and `install-php-extensions` needs
+`pecl` for every PECL extension, even from GitHub sources. A `versions.json` entry with
+`extension_sources` therefore builds the PECL extensions with
+`FS.source/usr/local/bin/docker-php-ext-from-source` (phpize, configure, make; keeps the
+runtime libraries, purges the build deps). Core extensions still use
+`install-php-extensions`. `generate-dockerfiles.py` copies `FS.source/` only into those
+build contexts, so 8.5 and older stay unchanged.
+
+```json
+"extension_sources": {
+  "build_deps": ["libmagickwand-dev", "libzstd-dev", "liblz4-dev"],
+  "php": [
+    {"name": "igbinary", "url": "https://codeload.github.com/igbinary/igbinary/tar.gz/<commit>"},
+    {"name": "redis", "url": "https://pecl.php.net/get/redis-6.4.0RC3.tgz", "configure": "--enable-redis-igbinary ..."}
+  ],
+  "toolbox": [{"name": "xdebug", "url": "..."}, {"name": "pcov", "url": "..."}]
+}
+```
+
+Order matters (igbinary before redis). Pin GitHub sources to a commit, never a branch.
+Leaving preview: replace each commit URL with the stable PECL release
+(`https://pecl.php.net/get/<ext>-<version>.tgz`), set `"preview": false`, then regenerate.
+The workflows read `preview` at run time and switch to the normal tags.
+
+Upstream `php:8.6.x-fpm` reports **ZTS** in `php -v` (8.5 is NTS). That comes from the
+official image, not from this repo; keep it in mind for extensions and benchmarks.
+
 ## GitHub Actions Workflows
 
 ### Version-Specific Workflows
@@ -354,28 +388,16 @@ image: ghcr.io/wilma-digital/php:8.5-toolbox-node24
 
 ## Common Tasks
 
-### Adding a New PHP Major Version
+### Adding a New PHP Minor Version
 
-1. Edit `versions.json`:
-   ```json
-   "8.6": {
-     "php_version": "8.6.0",
-     "base_image": "wilmadigital/php-base:trixie-latest",
-     "patch_versions": [0],
-     "php_runtime_libs": "...",
-     "php_build_libs": "..."
-   }
-   ```
-
-2. Regenerate:
-   ```bash
-   ./generate-dockerfiles.py
-   ./generate-workflows.py
-   ```
-
-3. Create `src/8.6/src/FS/` directory with php.ini
-
-4. Test build locally
+1. Add the minor to `versions.json` with `"build": "official"`, `"debian"`,
+   `"maintained": true` and `patch_versions`. If the PECL extensions do not have
+   releases for it yet, add `"preview": true` and `extension_sources` (see the 8.6 entry).
+2. Add a cron slot to `BASE_SCHEDULE` in `generate-workflows.py` and the minor to both
+   matrices in `.github/workflows/pull_request.yml`.
+3. Regenerate (`./generate-dockerfiles.py`, `./generate-workflows.py`) and build fpm and
+   toolbox locally. This creates new workflow files, so it is a manual PR: `GITHUB_TOKEN`
+   (check-releases) may not push them.
 
 ### Adding a New Node.js Version
 

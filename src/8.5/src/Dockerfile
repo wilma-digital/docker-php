@@ -6,7 +6,11 @@
 # upstream security fixes) and adds extensions with install-php-extensions,
 # which also pulls the matching runtime libraries and removes build deps.
 #
-# Variables: PHP_VERSION, DEBIAN_CODENAME
+# Variables: PHP_VERSION, DEBIAN_CODENAME and the PECL blocks, which
+# generate-dockerfiles.py fills from versions.json: PECL releases through
+# install-php-extensions by default, or source archives built with
+# docker-php-ext-from-source when the entry has "extension_sources" (8.6+:
+# the official image ships no pecl).
 
 ARG PHP_VERSION="8.5.14"
 

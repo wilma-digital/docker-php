@@ -53,9 +53,17 @@ jobs:
             echo "::error::versions.json: php_version for 8.2 or node_versions has an unexpected format"
             exit 1
           fi
-          echo "PHP $PHP, Node $NODES"
-          echo "php=$PHP" >> "$GITHUB_OUTPUT"
-          echo "nodes=$NODES" >> "$GITHUB_OUTPUT"
+          PREVIEW="$(jq -r '.versions["8.2"].preview // false' versions.json)"
+          if [ "$PREVIEW" != "true" ] && [ "$PREVIEW" != "false" ]; then
+            echo "::error::versions.json: preview for 8.2 must be true or false"
+            exit 1
+          fi
+          echo "PHP $PHP, Node $NODES, preview $PREVIEW"
+          {
+            echo "php=$PHP"
+            echo "nodes=$NODES"
+            echo "preview=$PREVIEW"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -72,8 +80,13 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           PHP: ${{ steps.versions.outputs.php }}
+          PREVIEW: ${{ steps.versions.outputs.preview }}
         run: |
-          if docker buildx imagetools inspect "ghcr.io/wilma-digital/php:$PHP-toolbox" >/dev/null 2>&1; then
+          # Preview minors get no Node variants until they leave preview.
+          if [ "$PREVIEW" = "true" ]; then
+            echo "::notice::PHP 8.2 is a preview (versions.json), no Node variants."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif docker buildx imagetools inspect "ghcr.io/wilma-digital/php:$PHP-toolbox" >/dev/null 2>&1; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT" = "push" ]; then
             echo "::notice::$PHP-toolbox is not on ghcr yet, the run after workflow 8.2 builds the Node variants."
