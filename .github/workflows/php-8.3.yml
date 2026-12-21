@@ -35,6 +35,8 @@ jobs:
     outputs:
       patches: ${{ steps.select.outputs.patches }}
       latest: ${{ steps.select.outputs.latest }}
+      suffix: ${{ steps.select.outputs.suffix }}
+      rolling: ${{ steps.select.outputs.rolling }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -62,22 +64,34 @@ jobs:
             echo "::error::versions.json: patch_versions for 8.3 missing or not numeric"
             exit 1
           fi
-          if [ "$EVENT" = "schedule" ]; then
+          # Preview minors (extensions from unreleased sources): only the newest
+          # patch, tags with -preview, no rolling X.Y tags.
+          PREVIEW="$(jq -r '.versions["8.3"].preview // false' versions.json)"
+          case "$PREVIEW" in
+            true) SUFFIX="-preview"; ROLLING="false" ;;
+            false) SUFFIX=""; ROLLING="true" ;;
+            *) echo "::error::versions.json: preview for 8.3 must be true or false"; exit 1 ;;
+          esac
+          if [ "$PREVIEW" = "true" ] || [ "$EVENT" = "schedule" ]; then
             SELECTED="$LATEST"
           elif [ "$REBUILD_ALL" = "true" ]; then
             SELECTED="$WINDOW"
           else
             SELECTED=""
             for p in $WINDOW; do
-              if [ "$p" = "$LATEST" ] || ! docker buildx imagetools inspect "ghcr.io/wilma-digital/php:8.3.$p-fpm" >/dev/null 2>&1; then
+              if [ "$p" = "$LATEST" ] || ! docker buildx imagetools inspect "ghcr.io/wilma-digital/php:8.3.$p-fpm$SUFFIX" >/dev/null 2>&1; then
                 SELECTED="$SELECTED $p"
               fi
             done
           fi
           PATCHES="[$(echo "$SELECTED" | xargs | tr ' ' ',')]"
-          echo "Building 8.3 patches: $PATCHES (window: [$WINDOW], newest: $LATEST)"
-          echo "patches=$PATCHES" >> "$GITHUB_OUTPUT"
-          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "Building 8.3 patches: $PATCHES (window: [$WINDOW], newest: $LATEST, preview: $PREVIEW)"
+          {
+            echo "patches=$PATCHES"
+            echo "latest=$LATEST"
+            echo "suffix=$SUFFIX"
+            echo "rolling=$ROLLING"
+          } >> "$GITHUB_OUTPUT"
 
   build-base:
     name: "PHP ${{ matrix.version }}.${{ matrix.patchVersion }} (${{ matrix.platform.arch }})"
@@ -198,9 +212,14 @@ jobs:
           V: ${{ matrix.version }}
           P: ${{ matrix.patchVersion }}
           LATEST: ${{ needs.plan.outputs.latest }}
+          SUFFIX: ${{ needs.plan.outputs.suffix }}
+          ROLLING: ${{ needs.plan.outputs.rolling }}
         run: |
-          NAMES="$V.$P $V.$P-fpm"
-          if [ "$P" = "$LATEST" ]; then
+          NAMES=""
+          for n in $V.$P $V.$P-fpm; do
+            NAMES="$NAMES $n$SUFFIX"
+          done
+          if [ "$ROLLING" = "true" ] && [ "$P" = "$LATEST" ]; then
             NAMES="$NAMES $V $V-fpm"
           fi
           TAGS=()
@@ -216,9 +235,14 @@ jobs:
           V: ${{ matrix.version }}
           P: ${{ matrix.patchVersion }}
           LATEST: ${{ needs.plan.outputs.latest }}
+          SUFFIX: ${{ needs.plan.outputs.suffix }}
+          ROLLING: ${{ needs.plan.outputs.rolling }}
         run: |
-          NAMES="$V.$P-toolbox"
-          if [ "$P" = "$LATEST" ]; then
+          NAMES=""
+          for n in $V.$P-toolbox; do
+            NAMES="$NAMES $n$SUFFIX"
+          done
+          if [ "$ROLLING" = "true" ] && [ "$P" = "$LATEST" ]; then
             NAMES="$NAMES $V-toolbox"
           fi
           TAGS=()
@@ -232,8 +256,8 @@ jobs:
       - name: Smoke test images
         shell: bash
         env:
-          PHP_REF: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm
-          TOOLBOX_REF: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox
+          PHP_REF: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm${{ needs.plan.outputs.suffix }}
+          TOOLBOX_REF: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox${{ needs.plan.outputs.suffix }}
         run: |
           set -euo pipefail
           docker pull "$PHP_REF"
@@ -247,7 +271,7 @@ jobs:
         uses: aquasecurity/trivy-action@master
         continue-on-error: true
         with:
-          image-ref: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm
+          image-ref: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm${{ needs.plan.outputs.suffix }}
           format: 'sarif'
           output: 'trivy-php.sarif'
           severity: 'CRITICAL,HIGH'
@@ -263,7 +287,7 @@ jobs:
         uses: anchore/sbom-action@v0
         continue-on-error: true
         with:
-          image: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm
+          image: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-fpm${{ needs.plan.outputs.suffix }}
           format: spdx-json
           output-file: 'sbom-php.spdx.json'
 
@@ -279,7 +303,7 @@ jobs:
         uses: aquasecurity/trivy-action@master
         continue-on-error: true
         with:
-          image-ref: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox
+          image-ref: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox${{ needs.plan.outputs.suffix }}
           format: 'sarif'
           output: 'trivy-toolbox.sarif'
           severity: 'CRITICAL,HIGH'
@@ -295,7 +319,7 @@ jobs:
         uses: anchore/sbom-action@v0
         continue-on-error: true
         with:
-          image: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox
+          image: ghcr.io/wilma-digital/php:${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox${{ needs.plan.outputs.suffix }}
           format: spdx-json
           output-file: 'sbom-toolbox.spdx.json'
 

@@ -6,7 +6,11 @@
 # upstream security fixes) and adds extensions with install-php-extensions,
 # which also pulls the matching runtime libraries and removes build deps.
 #
-# Variables: PHP_VERSION, DEBIAN_CODENAME
+# Variables: PHP_VERSION, DEBIAN_CODENAME and the PECL blocks, which
+# generate-dockerfiles.py fills from versions.json: PECL releases through
+# install-php-extensions by default, or source archives built with
+# docker-php-ext-from-source when the entry has "extension_sources" (8.6+:
+# the official image ships no pecl).
 
 ARG PHP_VERSION="{{PHP_VERSION}}"
 
@@ -17,13 +21,7 @@ FROM mlocati/php-extension-installer:2.12 AS installer
 # ---------------------------------------------------------------------------
 FROM php:${PHP_VERSION}-fpm-{{DEBIAN_CODENAME}} AS php
 
-# Pinned PECL extension versions for reproducible builds (latest stable).
-ARG IMAGICK_VERSION="3.8.1"
-ARG REDIS_VERSION="6.3.0"
-# 3.2.16 does not compile on PHP 8.5 (php_smart_string.h removed); 3.2.17RC1 does.
-ARG IGBINARY_VERSION="3.2.17RC1"
-ARG APCU_VERSION="5.1.28"
-ARG PHP_RUNTIME_REQUIREMENTS="jq curl patch unzip zip cron gosu less procps iputils-ping iproute2 libfcgi-bin"
+{{PECL_ARGS}}ARG PHP_RUNTIME_REQUIREMENTS="jq curl patch unzip zip cron gosu less procps iputils-ping iproute2 libfcgi-bin"
 ARG PHP_RUNTIME_REQUIREMENTS_EXTRA=""
 
 ENV DOCUMENT_ROOT="/var/www/html" \
@@ -43,18 +41,14 @@ RUN set -xe && \
     apt-get update && \
     apt-get install -y --no-install-recommends ${PHP_RUNTIME_REQUIREMENTS} ${PHP_RUNTIME_REQUIREMENTS_EXTRA} && \
     install-php-extensions \
-        bcmath bz2 exif ftp gd gmp intl mysqli opcache pcntl pdo_mysql soap sockets tidy xsl zip \
-        "imagick-${IMAGICK_VERSION}" \
-        "igbinary-${IGBINARY_VERSION}" \
-        "redis-${REDIS_VERSION}" \
-        "apcu-${APCU_VERSION}" && \
+        bcmath bz2 exif ftp gd gmp intl mysqli opcache pcntl pdo_mysql soap sockets tidy xsl zip{{PECL_ITEMS}} && \
     mkdir -p /home/www-data && \
     chown www-data:www-data /home/www-data && \
     chmod 711 /home/www-data && \
     usermod -d /home/www-data www-data && \
     /usr/local/bin/docker-layer-clean
 
-# Install mhsendmail (dev SMTP shim). Upstream ships an amd64 binary only, and it
+{{SOURCE_BUILD_STEP}}# Install mhsendmail (dev SMTP shim). Upstream ships an amd64 binary only, and it
 # is not wired into php.ini, so install it on amd64 and skip it elsewhere rather
 # than baking a non-runnable amd64 binary into the arm64 image.
 ARG TARGETARCH
@@ -107,9 +101,7 @@ EXPOSE 9000
 # ---------------------------------------------------------------------------
 FROM php AS toolbox
 
-ARG XDEBUG_VERSION="3.5.3"
-ARG PCOV_VERSION="1.0.12"
-ARG DEPLOYER_VERSION="^7.0"
+{{TOOLBOX_PECL_ARGS}}ARG DEPLOYER_VERSION="^7.0"
 ARG TOOLBOX_RUNTIME_REQUIREMENTS="git redis-tools mariadb-client percona-toolkit rsync openssh-client vim.tiny"
 ARG TOOLBOX_RUNTIME_REQUIREMENTS_EXTRA=""
 
@@ -125,8 +117,7 @@ ENV COMPOSER_HOME="/usr/local/composer"
 RUN set -xe && \
     apt-get update && \
     apt-get install -y --no-install-recommends ${TOOLBOX_RUNTIME_REQUIREMENTS} ${TOOLBOX_RUNTIME_REQUIREMENTS_EXTRA} && \
-    install-php-extensions "xdebug-${XDEBUG_VERSION}" "pcov-${PCOV_VERSION}" && \
-    rm -f "${PHP_INI_DIR}/conf.d/docker-php-ext-xdebug.ini" "${PHP_INI_DIR}/conf.d/docker-php-ext-pcov.ini" && \
+{{TOOLBOX_PECL_INSTALL}}    rm -f "${PHP_INI_DIR}/conf.d/docker-php-ext-xdebug.ini" "${PHP_INI_DIR}/conf.d/docker-php-ext-pcov.ini" && \
     echo "xdebug.mode=coverage" > "${PHP_INI_DIR}/conf.d/xdebug-coverage.ini" && \
     curl -fsSL https://rclone.org/install.sh | bash && \
     composer global require "deployer/deployer:${DEPLOYER_VERSION}" && \

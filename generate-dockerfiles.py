@@ -42,24 +42,107 @@ def generate_dockerfile(template: str, php_version: str, config: dict) -> str:
     return substitute_template(template, variables)
 
 
+# PECL blocks for the official template. Default: pinned PECL releases through
+# install-php-extensions. The text must stay byte-identical to what the template
+# held before the placeholders, so versions without extension_sources (8.5)
+# generate the same Dockerfile as before.
+PECL_RELEASE_ARGS = """# Pinned PECL extension versions for reproducible builds (latest stable).
+ARG IMAGICK_VERSION="3.8.1"
+ARG REDIS_VERSION="6.3.0"
+# 3.2.16 does not compile on PHP 8.5 (php_smart_string.h removed); 3.2.17RC1 does.
+ARG IGBINARY_VERSION="3.2.17RC1"
+ARG APCU_VERSION="5.1.28"
+"""
+PECL_RELEASE_ITEMS = """ \\
+        "imagick-${IMAGICK_VERSION}" \\
+        "igbinary-${IGBINARY_VERSION}" \\
+        "redis-${REDIS_VERSION}" \\
+        "apcu-${APCU_VERSION}\""""
+TOOLBOX_RELEASE_ARGS = """ARG XDEBUG_VERSION="3.5.3"
+ARG PCOV_VERSION="1.0.12"
+"""
+TOOLBOX_RELEASE_INSTALL = """    install-php-extensions "xdebug-${XDEBUG_VERSION}" "pcov-${PCOV_VERSION}" && \\
+"""
+
+
+def _source_specs(entries: list) -> str:
+    """Render extension_sources entries as docker-php-ext-from-source arguments."""
+    lines = []
+    for e in entries:
+        for key in ('name', 'url'):
+            if not e.get(key) or '|' in e[key] or "'" in e[key]:
+                raise ValueError(f"extension_sources: invalid {key} in {e}")
+        spec = f"{e['name']}|{e['url']}"
+        if e.get('configure'):
+            if '|' in e['configure'] or "'" in e['configure']:
+                raise ValueError(f"extension_sources: invalid configure in {e}")
+            spec += f"|{e['configure']}"
+        lines.append(f"        '{spec}'")
+    return ' \\\n'.join(lines)
+
+
+def official_pecl_blocks(config: dict) -> dict:
+    """Template variables for the PECL blocks of the official template."""
+    sources = config.get('extension_sources')
+    if not sources:
+        return {
+            'PECL_ARGS': PECL_RELEASE_ARGS,
+            'PECL_ITEMS': PECL_RELEASE_ITEMS,
+            'SOURCE_BUILD_STEP': '',
+            'TOOLBOX_PECL_ARGS': TOOLBOX_RELEASE_ARGS,
+            'TOOLBOX_PECL_INSTALL': TOOLBOX_RELEASE_INSTALL,
+        }
+
+    php_deps = ' '.join(sources.get('build_deps', []))
+    step = f"""# PECL extensions built from source archives: this official image ships no
+# pecl, so install-php-extensions cannot install them. Archives (PECL release
+# or pinned commit) come from versions.json -> extension_sources.
+# hadolint ignore=DL3008
+RUN set -xe && \\
+    chmod 755 /usr/local/bin/docker-php-ext-from-source && \\
+    EXT_BUILD_DEPS="{php_deps}" docker-php-ext-from-source \\
+{_source_specs(sources['php'])} && \\
+    /usr/local/bin/docker-layer-clean
+
+"""
+    toolbox = f"""    EXT_BUILD_DEPS="" docker-php-ext-from-source \\
+{_source_specs(sources['toolbox'])} && \\
+"""
+    return {
+        'PECL_ARGS': '',
+        'PECL_ITEMS': '',
+        'SOURCE_BUILD_STEP': step,
+        'TOOLBOX_PECL_ARGS': '',
+        'TOOLBOX_PECL_INSTALL': toolbox,
+    }
+
+
 def generate_official_dockerfile(template: str, config: dict) -> str:
     """Generate the base Dockerfile from the official php image template."""
     variables = {
         'PHP_VERSION': config['php_version'],
         'DEBIAN_CODENAME': config['debian'],
+        **official_pecl_blocks(config),
     }
 
     return substitute_template(template, variables)
 
 
-def sync_official_fs(script_dir: Path, dockerfile_dir: Path) -> None:
+def sync_official_fs(script_dir: Path, dockerfile_dir: Path, config: dict) -> None:
     """Copy the shared helper scripts (entrypoint etc.) into the build context.
 
     The official php image lacks the helpers that wilmadigital/php-base used to
     provide, so they live once in FS.official/ and are copied next to php.ini.
+    FS.source/ (docker-php-ext-from-source) is added only for versions that
+    build PECL extensions from source, so the other build contexts stay unchanged.
     """
     import shutil
     shutil.copytree(script_dir / 'FS.official', dockerfile_dir / 'FS', dirs_exist_ok=True)
+    helper = dockerfile_dir / 'FS' / 'usr' / 'local' / 'bin' / 'docker-php-ext-from-source'
+    if config.get('extension_sources'):
+        shutil.copytree(script_dir / 'FS.source', dockerfile_dir / 'FS', dirs_exist_ok=True)
+    elif helper.exists():
+        helper.unlink()
 
 
 def generate_node_dockerfile(node_template: str, config: dict, node_version: int) -> str:
@@ -117,7 +200,7 @@ def main():
         # else still compiles PHP on top of wilmadigital/php-base.
         if version_config.get('build') == 'official':
             dockerfile_content = generate_official_dockerfile(official_template, version_config)
-            sync_official_fs(script_dir, dockerfile_dir)
+            sync_official_fs(script_dir, dockerfile_dir, version_config)
         else:
             dockerfile_content = generate_dockerfile(template, php_version, version_config)
 

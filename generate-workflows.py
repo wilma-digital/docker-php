@@ -50,6 +50,7 @@ BASE_SCHEDULE = {
     '8.3': '00 8 * * 1',
     '8.4': '30 8 * * 1',
     '8.5': '00 9 * * 1',
+    '8.6': '30 9 * * 1',
 }
 
 # Native runners per architecture (no QEMU emulation).
@@ -115,6 +116,8 @@ def _merge_manifest_step(name: str, tags: list, rolling_tags: list, target: str)
 
     `tags` are written for every patch (X.Y.Z...), `rolling_tags` (X.Y...) only
     for the newest patch of the window (plan output `latest`, from versions.json).
+    A preview minor (versions.json "preview": true) gets the plan's suffix
+    (-preview) on every tag and no rolling tags.
     """
     fixed = ' '.join(tags)
     rolling = ' '.join(rolling_tags)
@@ -123,9 +126,14 @@ def _merge_manifest_step(name: str, tags: list, rolling_tags: list, target: str)
           V: ${{{{ matrix.version }}}}
           P: ${{{{ matrix.patchVersion }}}}
           LATEST: ${{{{ needs.plan.outputs.latest }}}}
+          SUFFIX: ${{{{ needs.plan.outputs.suffix }}}}
+          ROLLING: ${{{{ needs.plan.outputs.rolling }}}}
         run: |
-          NAMES="{fixed}"
-          if [ "$P" = "$LATEST" ]; then
+          NAMES=""
+          for n in {fixed}; do
+            NAMES="$NAMES $n$SUFFIX"
+          done
+          if [ "$ROLLING" = "true" ] && [ "$P" = "$LATEST" ]; then
             NAMES="$NAMES {rolling}"
           fi
           TAGS=()
@@ -217,8 +225,9 @@ def generate_base_workflow(version: str, version_config: dict) -> str:
         for arch, runner in PLATFORMS
     )
 
-    php_ref = IMAGE + ":${{ matrix.version }}.${{ matrix.patchVersion }}-fpm"
-    toolbox_ref = IMAGE + ":${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox"
+    suffix = "${{ needs.plan.outputs.suffix }}"
+    php_ref = IMAGE + ":${{ matrix.version }}.${{ matrix.patchVersion }}-fpm" + suffix
+    toolbox_ref = IMAGE + ":${{ matrix.version }}.${{ matrix.patchVersion }}-toolbox" + suffix
 
     return f"""name: "{version}"
 on:
@@ -257,6 +266,8 @@ jobs:
     outputs:
       patches: ${{{{ steps.select.outputs.patches }}}}
       latest: ${{{{ steps.select.outputs.latest }}}}
+      suffix: ${{{{ steps.select.outputs.suffix }}}}
+      rolling: ${{{{ steps.select.outputs.rolling }}}}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -284,22 +295,34 @@ jobs:
             echo "::error::versions.json: patch_versions for {version} missing or not numeric"
             exit 1
           fi
-          if [ "$EVENT" = "schedule" ]; then
+          # Preview minors (extensions from unreleased sources): only the newest
+          # patch, tags with -preview, no rolling X.Y tags.
+          PREVIEW="$(jq -r '.versions["{version}"].preview // false' versions.json)"
+          case "$PREVIEW" in
+            true) SUFFIX="-preview"; ROLLING="false" ;;
+            false) SUFFIX=""; ROLLING="true" ;;
+            *) echo "::error::versions.json: preview for {version} must be true or false"; exit 1 ;;
+          esac
+          if [ "$PREVIEW" = "true" ] || [ "$EVENT" = "schedule" ]; then
             SELECTED="$LATEST"
           elif [ "$REBUILD_ALL" = "true" ]; then
             SELECTED="$WINDOW"
           else
             SELECTED=""
             for p in $WINDOW; do
-              if [ "$p" = "$LATEST" ] || ! docker buildx imagetools inspect "{IMAGE}:{version}.$p-fpm" >/dev/null 2>&1; then
+              if [ "$p" = "$LATEST" ] || ! docker buildx imagetools inspect "{IMAGE}:{version}.$p-fpm$SUFFIX" >/dev/null 2>&1; then
                 SELECTED="$SELECTED $p"
               fi
             done
           fi
           PATCHES="[$(echo "$SELECTED" | xargs | tr ' ' ',')]"
-          echo "Building {version} patches: $PATCHES (window: [$WINDOW], newest: $LATEST)"
-          echo "patches=$PATCHES" >> "$GITHUB_OUTPUT"
-          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "Building {version} patches: $PATCHES (window: [$WINDOW], newest: $LATEST, preview: $PREVIEW)"
+          {{
+            echo "patches=$PATCHES"
+            echo "latest=$LATEST"
+            echo "suffix=$SUFFIX"
+            echo "rolling=$ROLLING"
+          }} >> "$GITHUB_OUTPUT"
 
   build-base:
     name: "PHP ${{{{ matrix.version }}}}.${{{{ matrix.patchVersion }}}} (${{{{ matrix.platform.arch }}}})"
@@ -430,9 +453,17 @@ jobs:
             echo "::error::versions.json: php_version for {version} or node_versions has an unexpected format"
             exit 1
           fi
-          echo "PHP $PHP, Node $NODES"
-          echo "php=$PHP" >> "$GITHUB_OUTPUT"
-          echo "nodes=$NODES" >> "$GITHUB_OUTPUT"
+          PREVIEW="$(jq -r '.versions["{version}"].preview // false' versions.json)"
+          if [ "$PREVIEW" != "true" ] && [ "$PREVIEW" != "false" ]; then
+            echo "::error::versions.json: preview for {version} must be true or false"
+            exit 1
+          fi
+          echo "PHP $PHP, Node $NODES, preview $PREVIEW"
+          {{
+            echo "php=$PHP"
+            echo "nodes=$NODES"
+            echo "preview=$PREVIEW"
+          }} >> "$GITHUB_OUTPUT"
 
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -449,8 +480,13 @@ jobs:
         env:
           EVENT: ${{{{ github.event_name }}}}
           PHP: ${{{{ steps.versions.outputs.php }}}}
+          PREVIEW: ${{{{ steps.versions.outputs.preview }}}}
         run: |
-          if docker buildx imagetools inspect "{IMAGE}:$PHP-toolbox" >/dev/null 2>&1; then
+          # Preview minors get no Node variants until they leave preview.
+          if [ "$PREVIEW" = "true" ]; then
+            echo "::notice::PHP {version} is a preview (versions.json), no Node variants."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif docker buildx imagetools inspect "{IMAGE}:$PHP-toolbox" >/dev/null 2>&1; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT" = "push" ]; then
             echo "::notice::$PHP-toolbox is not on ghcr yet, the run after workflow {version} builds the Node variants."

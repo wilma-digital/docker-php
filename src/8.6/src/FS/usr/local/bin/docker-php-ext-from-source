@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Build PHP extensions from source archives with phpize.
+#
+# For PHP minors whose official image ships no pear/pecl (8.6+), where
+# install-php-extensions cannot install PECL extensions, not even from GitHub.
+# Copied only into build contexts whose versions.json entry has
+# "extension_sources" (see generate-dockerfiles.py).
+#
+# Usage:
+#   EXT_BUILD_DEPS="libmagickwand-dev" docker-php-ext-from-source \
+#       'igbinary|https://.../igbinary.tar.gz' \
+#       'redis|https://.../redis.tgz|--enable-redis-igbinary'
+#
+# Each argument is name|url[|configure options]. Archives must hold one top-level
+# directory with config.m4 (PECL .tgz and GitHub codeload tarballs both do).
+# Order matters: build igbinary before redis so redis finds its headers.
+#
+# Build deps ($PHPIZE_DEPS and EXT_BUILD_DEPS) are removed afterwards; the
+# packages providing the shared libraries the extensions link against are kept.
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+if [[ $# -eq 0 ]]; then
+    echo "usage: $0 'name|url[|configure options]' ..." >&2
+    exit 64
+fi
+
+# shellcheck disable=SC2206 # word splitting of the package lists is intended
+build_deps=(${PHPIZE_DEPS} ${EXT_BUILD_DEPS:-})
+saved_manual="$(apt-mark showmanual)"
+
+apt-get update
+apt-get install -y --no-install-recommends "${build_deps[@]}"
+
+for spec in "$@"; do
+    IFS='|' read -r name url options <<<"${spec}"
+    if [[ -z "${name}" || -z "${url}" ]]; then
+        echo "invalid spec: ${spec}" >&2
+        exit 64
+    fi
+
+    echo "-----> Building ${name} from ${url}"
+    dir="$(mktemp -d)"
+    curl -fsSL --retry 5 "${url}" | tar -xz -C "${dir}" --strip-components=1
+    (
+        cd "${dir}"
+        phpize
+        # shellcheck disable=SC2086 # configure options are a word list
+        ./configure ${options:-}
+        make -j"$(nproc)"
+        make install
+    )
+    rm -rf "${dir}"
+    docker-php-ext-enable "${name}"
+done
+
+# Keep the runtime libraries of every extension, drop the build deps
+# (same approach as the official php image).
+apt-mark auto '.*' >/dev/null
+# shellcheck disable=SC2086 # list of package names
+[[ -n "${saved_manual}" ]] && apt-mark manual ${saved_manual} >/dev/null
+find "$(php-config --extension-dir)" -name '*.so' -exec ldd {} + \
+    | awk '/=>/ { so = $(NF-1); if (index(so, "/usr/local/") == 1) next; gsub("^/(usr/)?", "", so); print so }' \
+    | sort -u \
+    | xargs -r dpkg-query --search \
+    | cut -d: -f1 \
+    | sort -u \
+    | xargs -r apt-mark manual >/dev/null
+apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false
+
+php -m >/dev/null
